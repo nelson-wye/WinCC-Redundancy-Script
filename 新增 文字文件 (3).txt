@@ -1,0 +1,220 @@
+Option Explicit
+
+' ========== CONFIGURATION ==========
+Const WINCC_CONN_NAME = "SWToolbox_TOPServer"
+
+Const PRI_NODE = "10.30.16.204"
+Const PRI_PROGID = "SWToolbox.TOPServer.V6"
+
+Const SEC_NODE = "10.30.16.205"
+Const SEC_PROGID = "SWToolbox.TOPServer.V6"
+
+' How many consecutive successful pings to primary are required before switching back
+Const BACK_TO_PRI_REQUIRED = 3
+
+' Minimum seconds to wait between switches to avoid rapid oscillation
+Const COOLDOWN_SECONDS = 30
+
+' ===================================
+
+' Module-level state (persists across timer runs in WinCC global action)
+Dim gPriSuccessCount
+Dim gLastSwitchTime
+
+' Initialize on first run
+If IsEmpty(gPriSuccessCount) Then gPriSuccessCount = 0
+If IsEmpty(gLastSwitchTime) Then gLastSwitchTime = #1/1/1970#
+
+Sub OPC_Redundancy_Watchdog()
+    On Error Resume Next
+
+    Dim objConn
+    Dim CurrentNode, CurrentServer
+    Dim bPriAlive, bSecAlive
+    Dim nowTime, secondsSinceLastSwitch
+
+    nowTime = Now
+    secondsSinceLastSwitch = DateDiff("s", gLastSwitchTime, nowTime)
+
+    ' Get the WinCC Connection Object
+    Set objConn = Nothing
+    Set objConn = HMIRuntime.Connections(WINCC_CONN_NAME)
+
+    If Err.Number <> 0 Or IsObject(objConn) = False Then
+        HMIRuntime.Trace Timestamp() & " REDUNDANCY ERROR: Connection '" & WINCC_CONN_NAME & "' not found. Err=" & Err.Number & " " & Err.Description & vbCrLf
+        Err.Clear
+        Exit Sub
+    End If
+
+    ' Read current settings (AccessPath = computer name/IP, ServerName = ProgID)
+    CurrentNode = NormalizeString(objConn.AccessPath)
+    CurrentServer = NormalizeString(objConn.ServerName)
+
+    ' --- STEP 1: Check Primary Health ---
+    bPriAlive = PingAddress(PRI_NODE)
+
+    If bPriAlive Then
+        gPriSuccessCount = gPriSuccessCount + 1
+    Else
+        gPriSuccessCount = 0
+    End If
+
+    ' If primary is alive and we've seen it succeed BACK_TO_PRI_REQUIRED times, attempt to move back
+    If bPriAlive And gPriSuccessCount >= BACK_TO_PRI_REQUIRED Then
+
+        ' Only switch back if not already on primary and cooldown passed
+        If Not IsSameNode(CurrentNode, PRI_NODE) Or Not IsSameServer(CurrentServer, PRI_PROGID) Then
+
+            If secondsSinceLastSwitch < COOLDOWN_SECONDS Then
+                HMIRuntime.Trace Timestamp() & " REDUNDANCY: Primary up but cooldown active (" & secondsSinceLastSwitch & "s < " & COOLDOWN_SECONDS & "s). Waiting." & vbCrLf
+            Else
+                HMIRuntime.Trace Timestamp() & " REDUNDANCY: Primary (" & PRI_NODE & ") is healthy. Switching back..." & vbCrLf
+                If SwitchConnection(objConn, PRI_NODE, PRI_PROGID) Then
+                    gLastSwitchTime = Now
+                End If
+            End If
+
+        Else
+            ' already on primary
+            ' HMIRuntime.Trace Timestamp() & " REDUNDANCY: Already on Primary." & vbCrLf
+        End If
+
+    ElseIf Not bPriAlive Then
+        ' Primary down -> ensure we're on secondary
+        HMIRuntime.Trace Timestamp() & " REDUNDANCY WARNING: Primary (" & PRI_NODE & ") failed ping." & vbCrLf
+
+        ' If already on secondary and progid matches, nothing to do
+        If IsSameNode(CurrentNode, SEC_NODE) And IsSameServer(CurrentServer, SEC_PROGID) Then
+            HMIRuntime.Trace Timestamp() & " REDUNDANCY: Running on Backup Server." & vbCrLf
+        Else
+            ' Try secondary
+            bSecAlive = PingAddress(SEC_NODE)
+            If bSecAlive Then
+                If secondsSinceLastSwitch < COOLDOWN_SECONDS Then
+                    HMIRuntime.Trace Timestamp() & " REDUNDANCY: Secondary is up but cooldown active (" & secondsSinceLastSwitch & "s < " & COOLDOWN_SECONDS & "s). Waiting." & vbCrLf
+                Else
+                    HMIRuntime.Trace Timestamp() & " REDUNDANCY: Switching to Secondary (" & SEC_NODE & ")..." & vbCrLf
+                    If SwitchConnection(objConn, SEC_NODE, SEC_PROGID) Then
+                        gLastSwitchTime = Now
+                    End If
+                End If
+            Else
+                HMIRuntime.Trace Timestamp() & " REDUNDANCY CRITICAL: BOTH Primary and Secondary are down!" & vbCrLf
+            End If
+        End If
+
+    Else
+        ' Primary pinged OK but haven't reached BACK_TO_PRI_REQUIRED yet
+        HMIRuntime.Trace Timestamp() & " REDUNDANCY: Primary ping succeeded (" & gPriSuccessCount & "/" & BACK_TO_PRI_REQUIRED & ")." & vbCrLf
+    End If
+
+    Set objConn = Nothing
+    Err.Clear
+End Sub
+
+' -------------------------------------------------------
+' Helper Sub: Switches the WinCC Connection
+' Returns True on success, False on failure
+' -------------------------------------------------------
+Function SwitchConnection(objConnection, sNode, sProgID)
+    On Error Resume Next
+    SwitchConnection = False
+
+    ' Defensive checks
+    If IsObject(objConnection) = False Then
+        HMIRuntime.Trace Timestamp() & " REDUNDANCY ERROR: invalid connection object." & vbCrLf
+        Exit Function
+    End If
+
+    ' 1. Disconnect
+    objConnection.Connected = False
+    If Err.Number <> 0 Then
+        HMIRuntime.Trace Timestamp() & " REDUNDANCY ERROR: Failed to disconnect. " & Err.Number & " " & Err.Description & vbCrLf
+        Err.Clear
+        Exit Function
+    End If
+
+    ' 2. Apply New Settings
+    objConnection.AccessPath = sNode
+    objConnection.ServerName = sProgID
+    If Err.Number <> 0 Then
+        HMIRuntime.Trace Timestamp() & " REDUNDANCY ERROR: Failed to set AccessPath/ServerName. " & Err.Number & " " & Err.Description & vbCrLf
+        Err.Clear
+        Exit Function
+    End If
+
+    ' 3. Reconnect
+    objConnection.Connected = True
+    If Err.Number <> 0 Then
+        HMIRuntime.Trace Timestamp() & " REDUNDANCY ERROR: Failed to reconnect. " & Err.Number & " " & Err.Description & vbCrLf
+        Err.Clear
+        Exit Function
+    End If
+
+    HMIRuntime.Trace Timestamp() & " REDUNDANCY SUCCESS: Switched to " & sNode & " (" & sProgID & ")." & vbCrLf
+    SwitchConnection = True
+End Function
+
+' -------------------------------------------------------
+' Helper Function: Pings an IP/Hostname via WMI
+' Returns TRUE if reply received, FALSE if timeout/unreachable
+' Note: Win32_PingStatus uses WMI and may require permissions; it can be slower.
+' -------------------------------------------------------
+Function PingAddress(strTarget)
+    On Error Resume Next
+    Dim objWMI, colPings, objPing
+    Dim bReachable
+    bReachable = False
+
+    Set objWMI = Nothing
+    Set colPings = Nothing
+
+    Set objWMI = GetObject("winmgmts:\\.\root\cimv2")
+    If Err.Number <> 0 Then
+        Err.Clear
+        PingAddress = False
+        Exit Function
+    End If
+
+    Set colPings = objWMI.ExecQuery("Select * From Win32_PingStatus Where Address = '" & strTarget & "'")
+    If Err.Number <> 0 Or IsNull(colPings) Then
+        Err.Clear
+        PingAddress = False
+        Exit Function
+    End If
+
+    For Each objPing In colPings
+        If Not IsNull(objPing.StatusCode) Then
+            If objPing.StatusCode = 0 Then
+                bReachable = True
+                Exit For
+            End If
+        End If
+    Next
+
+    Set colPings = Nothing
+    Set objWMI = Nothing
+
+    PingAddress = bReachable
+End Function
+
+' Utility: normalize string for comparisons
+Function NormalizeString(s)
+    If IsNull(s) Then
+        NormalizeString = ""
+    Else
+        NormalizeString = LCase(Trim(CStr(s)))
+    End If
+End Function
+
+Function IsSameNode(a, b)
+    IsSameNode = (NormalizeString(a) = NormalizeString(b))
+End Function
+
+Function IsSameServer(a, b)
+    IsSameServer = (NormalizeString(a) = NormalizeString(b))
+End Function
+
+Function Timestamp()
+    Timestamp = "[" & FormatDateTime(Now, vbShortDate) & " " & FormatDateTime(Now, vbLongTime) & "]"
+End Function
